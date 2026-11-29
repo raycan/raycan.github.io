@@ -702,7 +702,7 @@
   .framer-1jew5gt-container{display:none !important}
   #drift-hero{position:fixed;inset:0;z-index:0;pointer-events:none;background:#f9f8f6}
   #drift-hero canvas{display:block;width:100%;height:100%}
-  /* Live time + wind-direction vane, pinned bottom-left. Reuses the Drift feature's
+  /* Reading time + wind-direction vane, pinned bottom-left. Reuses the Drift feature's
      wind state (see docs/plans/2026-06-30-001-feat-live-wind-drift-visualization-plan.md
      in the nutmeg repo) -- no separate fetch layer. Sits above the canvas (z-index 1,
      matching #main). */
@@ -716,7 +716,7 @@
   #wx-vane .wx-time,
   #wx-vane .wx-wind{display:inline-flex;align-items:center;margin:0;padding:4px 8px;border-radius:16px;
     background:#191411;color:#fff;font-size:10px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;white-space:nowrap}
-  #wx-vane .wx-time-zone{margin-left:3px}
+  #wx-vane[data-wind-state="unavailable"] svg{visibility:hidden}
   #wx-vane .wx-wind-sep{opacity:0.55}
   /* Container scaled to ~95% of the (expanded) viewBox's native units, matching the
      scale Figma itself renders the graphic at -- NOT the original 76x60 viewBox's
@@ -748,13 +748,13 @@
   @media (max-width: 809px){#wx-vane{bottom:auto;top:24px}}
 </style>
 <div id="drift-hero"><canvas id="drift-canvas" aria-hidden="true"></canvas></div>
-<div id="wx-vane" aria-hidden="true">
+<div id="wx-vane" data-wind-state="unavailable">
   <div class="wx-info">
     <p class="wx-city">Minneapolis</p>
-    <span class="wx-time"><span id="wx-vane-time">--:--</span><span class="wx-time-zone">CT</span></span>
+    <span class="wx-time" id="wx-vane-time">Wind unavailable</span>
     <span class="wx-wind"><span class="wx-wind-dir" id="wx-vane-dir">—</span><span class="wx-wind-sep"> · </span><span id="wx-vane-speed">— mph</span></span>
   </div>
-  <svg viewBox="0 -4 76 80" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <svg viewBox="0 -4 76 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
     <circle cx="37" cy="36" r="18" stroke="#191411" stroke-width="1.25" stroke-linecap="round" stroke-dasharray="2 4 6 8 6 4"/>
     <path d="M37 0L37.9797 2.63487L40.5355 1.46447L39.3651 4.02033L42 5L39.3651 5.97967L40.5355 8.53553L37.9797 7.36513L37 10L36.0203 7.36513L33.4645 8.53553L34.6349 5.97967L32 5L34.6349 4.02033L33.4645 1.46447L36.0203 2.63487L37 0Z" fill="#191411"/>
     <!-- Cardinal ticks: E, S, W complete the compass rose (North is the star above).
@@ -792,37 +792,33 @@
   // wind layer and is intentionally left diverged -- it isn't used to regenerate this
   // live script, so updating it now would be speculative. See the plan's Key
   // Technical Decisions if that changes (e.g. the Astro rebuild resuming). ---
-  const WIND_URL = 'https://api.open-meteo.com/v1/forecast?latitude=44.9778&longitude=-93.2650&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m&wind_speed_unit=mph';
-  const WIND_STORE_KEY = 'rc-wind-v1';
-  const WIND_SCHEMA_VERSION = 1;
-  // 60s, not the originally-planned 10min -- Open-Meteo's own data doesn't refresh any
-  // faster (~15min), but the needle re-checking and re-orienting every 10min read as
-  // "not following the wind" even with the between-poll flutter cue. Well within
-  // Open-Meteo's free-tier limits (5000/hr) for a low-traffic personal site.
+  const WIND_URL = 'https://api.open-meteo.com/v1/forecast?latitude=44.9778&longitude=-93.2650&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m&wind_speed_unit=mph&timeformat=unixtime';
+  const WIND_STORE_KEY = 'rc-wind-v2'; // v1 stored fetch time, not the reading time.
   const POLL_MS = 60 * 1000;
   const FETCH_TIMEOUT_MS = 8000;
   const STALE_AGE_MS = 60 * 60 * 1000;
-  const wind = { speed: null, direction: null, gust: null, lastSuccessTs: 0 };
+  const wind = { speed: null, direction: null, gust: null, observedAt: null };
+  let refreshOk = false;
 
+  function inRange(value, max) {
+    return Number.isFinite(value) && value >= 0 && value <= max;
+  }
+  function validReading(reading) {
+    return reading && inRange(reading.speed, 200) && inRange(reading.direction, 360)
+      && (reading.gust === null || inRange(reading.gust, 250))
+      && Number.isSafeInteger(reading.observedAt)
+      && reading.observedAt > 0 && reading.observedAt <= Date.now() + 120000;
+  }
   function loadWind(){
     try {
-      const raw = localStorage.getItem(WIND_STORE_KEY);
-      if (!raw) return;
-      const v = JSON.parse(raw);
-      if (v && v.schemaVersion === WIND_SCHEMA_VERSION && isFinite(v.speed) && isFinite(v.direction) && isFinite(v.gust) && isFinite(v.ts)) {
-        wind.speed = v.speed; wind.direction = v.direction; wind.gust = v.gust; wind.lastSuccessTs = v.ts;
-      }
-    } catch (e) {} // private browsing / quota / disabled storage -> session-only, no persistence
+      const reading = JSON.parse(localStorage.getItem(WIND_STORE_KEY));
+      if (validReading(reading)) Object.assign(wind, {
+        speed: reading.speed, direction: reading.direction, gust: reading.gust, observedAt: reading.observedAt
+      });
+    } catch (e) {} // Storage may be unavailable.
   }
   function saveWind(){
-    try { localStorage.setItem(WIND_STORE_KEY, JSON.stringify({ schemaVersion: WIND_SCHEMA_VERSION, speed: wind.speed, direction: wind.direction, gust: wind.gust, ts: wind.lastSuccessTs })); } catch (e) {}
-  }
-  // Debug/inspection marker only, by design -- this is a decorative ambient
-  // background, not a data dashboard, so staleness has no visitor-facing UI.
-  // Computed on read rather than cached, so there's no separate flag to keep in sync.
-  function checkStale(){
-    const el = document.getElementById('drift-hero');
-    if (el) el.toggleAttribute('data-wind-stale', wind.lastSuccessTs > 0 && (Date.now() - wind.lastSuccessTs > STALE_AGE_MS));
+    try { localStorage.setItem(WIND_STORE_KEY, JSON.stringify(wind)); } catch (e) {}
   }
 
   async function fetchWind(){
@@ -830,27 +826,30 @@
     const to = setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS);
     try {
       const res = await fetch(WIND_URL, { signal: ac.signal });
-      if (!res.ok) return;
-      const data = await res.json();
-      const c = data && data.current;
-      const speed = c && c.wind_speed_10m, direction = c && c.wind_direction_10m, gust = c && c.wind_gusts_10m;
-      if (!isFinite(speed) || speed < 0 || speed > 200) return;
-      if (!isFinite(direction) || direction < 0 || direction > 360) return;
-      if (!isFinite(gust) || gust < 0 || gust > 250) return;
-      // Fetch-resolution always updates state/storage regardless of visibility or
-      // reduced-motion at resolution time; only rendering (added in U2) gates on those.
-      wind.speed = speed; wind.direction = direction; wind.gust = gust; wind.lastSuccessTs = Date.now();
+      if (!res.ok) return false;
+      const data = await res.json(), c = data?.current;
+      if (!c || data.current_units?.time !== 'unixtime'
+        || !['mp/h', 'mph'].includes(data.current_units.wind_speed_10m)
+        || data.current_units.wind_direction_10m !== '°'
+        || (c.wind_gusts_10m != null && !['mp/h', 'mph'].includes(data.current_units.wind_gusts_10m))
+        || !Number.isSafeInteger(c.time)) return false;
+      const reading = {
+        speed: c.wind_speed_10m, direction: c.wind_direction_10m,
+        gust: c.wind_gusts_10m ?? null, observedAt: c.time * 1000
+      };
+      if (!validReading(reading) || (wind.observedAt !== null && reading.observedAt < wind.observedAt)) return false;
+      Object.assign(wind, reading);
       saveWind();
+      return true;
     } catch (e) {
-      // network error, timeout (AbortController), or malformed JSON -- leave existing
-      // wind state in place; checkStale() will mark it stale once it's old enough.
+      return false; // Keep the last usable reading.
     } finally {
       clearTimeout(to);
     }
   }
 
   let pollTimer = 0, catchupTimer = 0;
-  function pollTick(){ fetchWind().then(afterWindUpdate); pollTimer = setTimeout(pollTick, POLL_MS); }
+  function pollTick(){ fetchWind().then(ok => { refreshOk = ok; afterWindUpdate(); }); pollTimer = setTimeout(pollTick, POLL_MS); }
   function startPolling(){ if (pollTimer) return; pollTick(); }
   // Also clears catchupTimer -- otherwise a pending catch-up from a brief visible
   // window can still fire pollTick() after the tab goes hidden again, silently
@@ -868,13 +867,9 @@
   const TURB_AMP = 0.24; // bounded turbulence around the wind direction; lowered from 0.35 for a tighter, more directional stream (~+/-20deg typical, +/-40deg peak). Lower = tighter, higher = looser/swirlier.
   const EASE_RATE = 1.2; // per-second convergence -- settles over a few seconds, never snaps
   function mapSpeed(mph){ if (mph == null) return BASE_VEL; const t = Math.min(1, Math.max(0, mph / 30)); return BASE_VEL * (0.5 + t * 1.5); } // clamped 0.55x-2.2x baseline
-  // -90deg corrects for the mismatch between compass bearing (0deg=North=screen-up)
-  // and the cos(a)/sin(a) angle space simulate() draws particles in (0=screen-right,
-  // since canvas y increases downward) -- without this offset the particle drift
-  // leans 90deg away from the direction the vane needle actually points for the same
-  // wind reading. Verified against the vane's own (dir+90)%360 CSS-rotate formula at
-  // all 4 cardinal directions -- both now resolve to the same on-screen direction.
-  function mapDirBias(deg){ if (deg == null) return 0; return (deg - 90) * Math.PI / 180; }
+  // Bearing is where the wind comes from. Air flows 180 degrees away, then
+  // subtract 90 degrees to convert North-up compass to the canvas x/y axes.
+  function mapDirBias(deg){ if (deg == null) return 0; return (deg + 90) * Math.PI / 180; }
   function mapTurbulence(gust){ if (gust == null) return 0; const t = Math.min(1, Math.max(0, gust / 40)); return t * 0.6; } // clamped, small fraction of particle size
 
   let easeSpeedMul = BASE_VEL, easeTurb = 0, easeDirBias = 0, lastEaseT = null;
@@ -900,7 +895,7 @@
     lastEaseT = null;
     simulate(0);
   }
-  // --- Time + wind-direction vane (pinned bottom-left; see the plan referenced
+  // --- Reading time + wind-direction vane (pinned bottom-left; see the plan referenced
   // above). A real DOM element, so it uses a native CSS transition instead of the
   // particle system's hand-rolled per-frame lerp -- updates once per wind reading,
   // not every animation frame, and reduced-motion disables the transition via CSS. ---
@@ -935,25 +930,29 @@
       vaneFlutter.style.setProperty('--vane-jitter-deg', (1 + g * 3) + 'deg');
     }
   }
-  const vaneTimeFmt = (() => { try { return new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'America/Chicago' }); } catch (e) { return null; } })();
-  // Colon rendered in its own medium-weight span, matching the Figma source's
-  // per-character weighting (hour/minute digits regular, separator medium).
-  function updateVaneTime(){
-    if (!vaneTimeEl || !vaneTimeFmt) return;
-    const parts = vaneTimeFmt.formatToParts(new Date());
-    vaneTimeEl.textContent = '';
-    for (const p of parts) {
-      if (p.type === 'dayPeriod') continue; // hour12 emits AM/PM -- Figma's design omits it
-      if (p.type === 'literal' && p.value === ':') {
-        const colon = document.createElement('span');
-        colon.className = 'wx-time-colon'; colon.textContent = ':';
-        vaneTimeEl.appendChild(colon);
-      } else {
-        vaneTimeEl.appendChild(document.createTextNode(p.value));
-      }
+  const vaneZone = 'America/Chicago';
+  const vaneTimeFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone: vaneZone });
+  const vaneDateFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: vaneZone });
+  const vaneDayKey = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: vaneZone });
+  function updateReadingTime(){
+    const state = wind.observedAt === null ? 'unavailable'
+      : Date.now() - wind.observedAt >= STALE_AGE_MS ? 'stale'
+      : refreshOk ? 'fresh' : 'cached';
+    document.getElementById('wx-vane')?.setAttribute('data-wind-state', state);
+    if (!vaneTimeEl) return;
+    if (state === 'unavailable') {
+      vaneTimeEl.textContent = 'Wind unavailable';
+      vaneTimeEl.removeAttribute('data-reading-time');
+      return;
     }
+    const date = vaneDayKey.format(wind.observedAt) === vaneDayKey.format(Date.now())
+      ? '' : vaneDateFmt.format(wind.observedAt) + ', ';
+    const reading = date + vaneTimeFmt.format(wind.observedAt) + ' CT';
+    vaneTimeEl.textContent = state === 'fresh' ? 'As of ' + reading
+      : (state === 'stale' ? 'Stale' : 'Cached') + ' · ' + reading;
+    vaneTimeEl.setAttribute('data-reading-time', new Date(wind.observedAt).toISOString());
   }
-  function afterWindUpdate(){ checkStale(); redrawStatic(); updateVaneNeedle(); updateVaneReadout(); }
+  function afterWindUpdate(){ updateReadingTime(); redrawStatic(); updateVaneNeedle(); updateVaneReadout(); }
 
   const targetCount = () => Math.round(Math.min(2200, Math.max(450, (W * H) / 1300)));
   const spawn = () => ({ x: Math.random()*W, y: Math.random()*H, c: cols[(Math.random()*cols.length)|0], life: 60 + Math.random()*120 });
@@ -970,7 +969,7 @@
     for (let i=0;i<parts.length;i++){ const p=parts[i];
       // Wind direction is the dominant flow; the noise field is now bounded turbulence
       // texture AROUND it (was inverted: noise dominant at +/-540deg, wind a ~14% nudge).
-      // Particles stream in the direction the vane needle points, with organic wobble.
+      // Particles stream downwind, opposite the source vane, with organic wobble.
       let a=easeDirBias + flow(p.x,p.y,t)*TURB_AMP;
       if (easeTurb) a += (Math.random()-0.5)*easeTurb;
       let vx=Math.cos(a)*easeSpeedMul, vy=Math.sin(a)*easeSpeedMul;
@@ -1031,12 +1030,12 @@
 
   // Load any prior reading before the first prewarm/render so a returning visitor's
   // last-known-good wind informs the very first frame instead of a bare-default flash.
-  loadWind(); checkStale();
+  loadWind(); updateReadingTime();
   render();
   startPolling();
   updateVaneNeedle();
   updateVaneReadout();
-  updateVaneTime(); setInterval(updateVaneTime, 30000);
+  setInterval(updateReadingTime, 30000);
 })();
 </script>
 
